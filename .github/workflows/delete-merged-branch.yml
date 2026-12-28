@@ -1,0 +1,75 @@
+# Replaces the GitHub setting "Automatically delete head branches", which has no exceptions and deleted a master branch (HAR-87).
+# Keep that setting OFF in every repository that has this file.
+name: Delete merged branch
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: delete-merged-branch-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  delete:
+    if: github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-slim
+    timeout-minutes: 3
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Delete the work branch and finished release branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          refs() { gh api --paginate "repos/$REPO/git/matching-refs/$1" --jq '.[] | "\(.ref) \(.object.sha)"'; }
+          tip() { refs "heads/$1" | awk -v ref="refs/heads/$1" '$1 == ref { print $2 }'; }
+          # True when a merged pull request had exactly this branch and commit: a branch without work yet is not finished.
+          merged() { [ -n "$(gh api --paginate "repos/$REPO/pulls?state=closed&per_page=100" --jq '.[] | select(.merged_at != null) | "\(.head.ref) \(.head.sha)"' | awk -v want="$1 $2" '$0 == want')" ]; }
+          # True when branch $2 contains commit $1.
+          contains() { [ "$(gh api "repos/$REPO/compare/$1...$2" --jq .behind_by)" = 0 ]; }
+
+          remove() { # name, expected commit
+            local open
+            # Other characters could cut the address of the request, and a different branch would be deleted.
+            [[ "$1" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "Kept $1: unusual characters in the name"; return 0; }
+            [ "$(tip "$1")" = "$2" ] || { echo "Kept $1: already gone, or it has newer commits"; return 0; }
+            open="$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[] | .head.ref, .base.ref')"
+            if grep -Fxq -- "$1" <<< "$open"; then echo "Kept $1: an open pull request uses it"; return 0; fi
+            if [ "${DRY_RUN:-}" = 1 ]; then echo "Would delete $1 ($2)"; return 0; fi
+            gh api -X DELETE "repos/$REPO/git/refs/heads/$1"
+            echo "Deleted $1 ($2)"
+          }
+
+          case "$HEAD_REF" in
+            master | main | develop) echo "Kept $HEAD_REF: permanent branch" ;;
+            release/* | hotfix/*) ;; # decided below
+            *) remove "$HEAD_REF" "$HEAD_SHA" ;;
+          esac
+
+          # A release or hotfix branch goes only when production and develop both contain it; a release also needs its tag.
+          production=master
+          [ -n "$(tip master)" ] || production=main
+          if [ -z "$(tip "$production")" ] || [ -z "$(tip develop)" ]; then echo "No release check: master/main or develop is missing"; exit 0; fi
+          { refs heads/release/; refs heads/hotfix/; } | while read -r ref sha; do
+            name="${ref#refs/heads/}"
+            if [[ "$name" == release/* ]]; then
+              version="${name#release/}"; version="v${version#v}"
+              tag="$(refs "tags/$version" | awk -v ref="refs/tags/$version" '$1 == ref')"
+              [ -n "$tag" ] || { echo "Kept $name: no tag $version"; continue; }
+            fi
+            contains "$sha" "$production" || { echo "Kept $name: not in $production"; continue; }
+            contains "$sha" develop || { echo "Kept $name: not in develop"; continue; }
+            merged "$name" "$sha" || { echo "Kept $name: no merged pull request for its last commit"; continue; }
+            remove "$name" "$sha"
+          done
